@@ -19,6 +19,8 @@ import socket
 import testtools
 import time
 
+from threading import Thread
+
 from oslo_log import log as logging
 from oslo_utils import uuidutils
 from tempest import config
@@ -1797,3 +1799,116 @@ class TrafficOperationsScenarioTest(test_base.LoadBalancerBaseTestWithCompute):
         # Send some requests and check that only backup member 2 is responding
         self.assertConsistentResponse((200, self.webserver2_response),
                                       url_for_tests)
+
+    @decorators.attr(type='slow')
+    @decorators.idempotent_id('45f5f018-1073-11eb-be7b-74e5f9e2a801')
+    def test_connection_limit_enforcement(self):
+        """Test scenario:
+
+        * Create LB, HTTP listener, pool, 2 members and validate traffic.
+        * For each connection_limit in [1, 2]:
+          - Update listener with connection_limit.
+          - Start (connection_limit + 1) threads.
+          - Threads within limit PASS (all HTTP 200).
+          - Thread exceeding limit times out (queued by LB, limit enforced).
+        * Queued connections prove LB connection_limit enforcement works.
+        """
+        listener_port = 107
+        listener_id, pool_id = self._listener_pool_create(
+            const.HTTP, listener_port)
+        self._test_basic_traffic(
+            const.HTTP, listener_port, pool_id, persistent=False)
+
+        # Test connection_limit enforcement: first set to 1, then update to 2
+        for connection_limit in [1, 2]:
+            LOG.info('Phase %s: Setting connection_limit=%s...',
+                     connection_limit, connection_limit)
+
+            # Update listener with new connection_limit
+            listener_kwargs = {
+                const.LISTENER_ID: listener_id,
+                const.CONNECTION_LIMIT: connection_limit}
+            self.mem_listener_client.update_listener(**listener_kwargs)
+            waiters.wait_for_status(self.mem_lb_client.show_loadbalancer,
+                                    self.lb_id, const.PROVISIONING_STATUS,
+                                    const.ACTIVE,
+                                    CONF.load_balancer.build_interval,
+                                    CONF.load_balancer.build_timeout)
+
+            # Create result array for (connection_limit + 1) threads
+            total_threads = connection_limit + 1
+            traffic_result = [None] * total_threads
+            threads = []
+
+            # Start 'connection_limit' threads that should succeed
+            for i in range(connection_limit):
+                LOG.info('Phase %s: Starting thread %s to hold slot...',
+                         connection_limit, i + 1)
+                t = Thread(
+                    target=self.http_requests_single_connection,
+                    args=(self.lb_vip_address, listener_port,
+                          10, 3, traffic_result, i, 10, '/slow?delay=5s'))
+                t.start()
+                threads.append(t)
+                time.sleep(2)
+
+            # Start 1 extra thread that should be queued and timeout
+            # 5s timeout ensures it's HAProxy queuing, not network issues
+            LOG.info('Phase %s: Starting thread %s (should be queued)...',
+                     connection_limit, total_threads)
+            t = Thread(
+                target=self.http_requests_single_connection,
+                args=(self.lb_vip_address, listener_port,
+                      1, 0, traffic_result, connection_limit, 5))
+            t.start()
+            threads.append(t)
+
+            # Wait for all threads to complete
+            for t in threads:
+                t.join()
+
+            # Log results
+            result_lines = ['Phase {} results:'.format(connection_limit)]
+            for i in range(total_threads):
+                result_lines.append('  Thread {}: {}'.format(
+                    i + 1, traffic_result[i]))
+            LOG.info('\n'.join(result_lines))
+
+            # Verify first 'connection_limit' threads succeeded
+            for i in range(connection_limit):
+                self.assertTrue(
+                    traffic_result[i]['ConnectionStatus'],
+                    'Phase {}: Thread {} should have succeeded'.format(
+                        connection_limit, i + 1))
+                for resp in traffic_result[i]['RespondData']:
+                    self.assertEqual(
+                        200, resp['ResponseCode'],
+                        'Phase %s: Thread %s request %s should have got '
+                        'HTTP 200' % (connection_limit, i + 1,
+                                      resp['RequestNumber']))
+                LOG.info('PASS: Phase %s Thread %s succeeded with all %s '
+                         'requests getting HTTP 200',
+                         connection_limit, i + 1,
+                         len(traffic_result[i]['RespondData']))
+
+            # Verify last thread was queued and timed out
+            last_result = traffic_result[connection_limit]
+            self.assertFalse(
+                last_result['ConnectionStatus'],
+                'Phase %s: Thread %s should have timed out while queued. '
+                'Got unexpected response: %s' % (
+                    connection_limit, total_threads,
+                    last_result['RespondData']))
+            self.assertIn(
+                'timed out',
+                str(last_result['RespondData']).lower(),
+                'Phase %s: Thread %s should fail with timeout, got: %s' % (
+                    connection_limit, total_threads,
+                    last_result['RespondData']))
+
+            LOG.info('PASS: Phase %s Thread %s timed out while queued '
+                     '(connection_limit=%s enforced): %s',
+                     connection_limit, total_threads, connection_limit,
+                     last_result['RespondData'])
+            LOG.info('Phase %s PASSED - connection_limit=%s correctly '
+                     'enforced', connection_limit, connection_limit)
