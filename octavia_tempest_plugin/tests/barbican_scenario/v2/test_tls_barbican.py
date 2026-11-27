@@ -1799,6 +1799,193 @@ class TLSWithBarbicanTest(test_base.LoadBalancerBaseTestWithCompute):
         # Test HTTP listener load balancing.
         self.check_members_balanced(self.lb_vip_address)
 
+    def _wait_for_lb_active(self):
+        waiters.wait_for_status(
+            self.mem_lb_client.show_loadbalancer,
+            self.lb_id, const.PROVISIONING_STATUS,
+            const.ACTIVE,
+            CONF.load_balancer.build_interval,
+            CONF.load_balancer.build_timeout)
+
+    def _create_tls_listener(self, port, tls_versions=None,
+                             tls_ciphers=None):
+        listener_name = data_utils.rand_name("lb_member_listener1-tls")
+        listener_kwargs = {
+            const.NAME: listener_name,
+            const.PROTOCOL: const.TERMINATED_HTTPS,
+            const.PROTOCOL_PORT: str(port),
+            const.LOADBALANCER_ID: self.lb_id,
+            const.DEFAULT_POOL_ID: self.pool_id,
+            const.DEFAULT_TLS_CONTAINER_REF: self.server_secret_ref,
+        }
+        if tls_versions is not None:
+            listener_kwargs[const.TLS_VERSIONS] = tls_versions
+        if tls_ciphers is not None:
+            listener_kwargs[const.TLS_CIPHERS] = tls_ciphers
+        listener = self.mem_listener_client.create_listener(
+            **listener_kwargs)
+        self.addCleanup(
+            self.mem_listener_client.cleanup_listener,
+            listener[const.ID],
+            lb_client=self.mem_lb_client, lb_id=self.lb_id)
+        self._wait_for_lb_active()
+        return listener
+
+    def _ssl_connect(self, port, tls_version, ciphers=None):
+        ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
+        ctx.check_hostname = False
+        ctx.verify_mode = ssl.CERT_NONE
+        ctx.minimum_version = tls_version
+        ctx.maximum_version = tls_version
+        if ciphers:
+            ctx.set_ciphers(ciphers)
+        s = socket.socket()
+        ssl_sock = ctx.wrap_socket(s)
+        ssl_sock.connect((self.lb_vip_address, port))
+        result = (ssl_sock.version(), ssl_sock.cipher()[0])
+        ssl_sock.close()
+        return result
+
+    def _ssl_should_fail(self, port, tls_version, ciphers=None):
+        ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
+        ctx.check_hostname = False
+        ctx.verify_mode = ssl.CERT_NONE
+        ctx.minimum_version = tls_version
+        ctx.maximum_version = tls_version
+        if ciphers:
+            ctx.set_ciphers(ciphers)
+        s = socket.socket()
+        ssl_sock = ctx.wrap_socket(s)
+        self.assertRaises(ssl.SSLError, ssl_sock.connect,
+                          (self.lb_vip_address, port))
+
+    @decorators.idempotent_id('e34b3e00-5dd0-4e16-8c6f-eb2907597c69')
+    def test_tls12_only_enforcement(self):
+        """Test TLS 1.2 only listener rejects TLS 1.3 connections."""
+        if not self.mem_listener_client.is_version_supported(
+                self.api_version, '2.17'):
+            raise self.skipException('tls_versions requires API v2.17+')
+
+        self._create_tls_listener(10443, tls_versions=['TLSv1.2'])
+
+        version, _ = self._ssl_connect(10443, ssl.TLSVersion.TLSv1_2)
+        self.assertEqual(version, 'TLSv1.2')
+        self._ssl_should_fail(10443, ssl.TLSVersion.TLSv1_3)
+
+    @decorators.idempotent_id('871072e8-530e-4282-989d-a19378042500')
+    def test_tls_cipher_enforcement(self):
+        """Test that the listener enforces configured TLS 1.2 ciphers."""
+        if not self.mem_listener_client.is_version_supported(
+                self.api_version, '2.15'):
+            raise self.skipException('tls_ciphers requires API v2.15+')
+
+        allowed_ciphers = ('ECDHE-RSA-AES256-GCM-SHA384:'
+                           'ECDHE-RSA-AES128-GCM-SHA256')
+        rejected_cipher = 'AES128-GCM-SHA256'
+
+        tls_versions = None
+        if self.mem_listener_client.is_version_supported(
+                self.api_version, '2.17'):
+            tls_versions = ['TLSv1.2']
+        self._create_tls_listener(10444, tls_versions=tls_versions,
+                                  tls_ciphers=allowed_ciphers)
+
+        for cipher in allowed_ciphers.split(':'):
+            _, negotiated = self._ssl_connect(
+                10444, ssl.TLSVersion.TLSv1_2, ciphers=cipher)
+            self.assertEqual(cipher, negotiated)
+        self._ssl_should_fail(10444, ssl.TLSVersion.TLSv1_2,
+                              ciphers=rejected_cipher)
+
+    @decorators.idempotent_id('fa83f62d-5f44-4474-95e6-2b8714a8df15')
+    def test_tls13_only_enforcement(self):
+        """Test TLS 1.3 only listener rejects TLS 1.2 connections."""
+        if not self.mem_listener_client.is_version_supported(
+                self.api_version, '2.17'):
+            raise self.skipException('tls_versions requires API v2.17+')
+
+        self._create_tls_listener(10445, tls_versions=['TLSv1.3'])
+
+        version, _ = self._ssl_connect(10445, ssl.TLSVersion.TLSv1_3)
+        self.assertEqual(version, 'TLSv1.3')
+        self._ssl_should_fail(10445, ssl.TLSVersion.TLSv1_2)
+
+    @decorators.idempotent_id('0549435f-1e34-4169-9856-08a498a2c320')
+    def test_tls13_cipher_enforcement(self):
+        """Test that the listener enforces configured TLS 1.3 ciphers."""
+        if not self.mem_listener_client.is_version_supported(
+                self.api_version, '2.17'):
+            raise self.skipException('tls_versions requires API v2.17+')
+
+        allowed_ciphers = ('TLS_AES_256_GCM_SHA384:'
+                           'TLS_AES_128_GCM_SHA256')
+        self._create_tls_listener(10447, tls_versions=['TLSv1.3'],
+                                  tls_ciphers=allowed_ciphers)
+
+        _, negotiated = self._ssl_connect(
+            10447, ssl.TLSVersion.TLSv1_3)
+        self.assertIn(negotiated, allowed_ciphers.split(':'))
+        self._ssl_should_fail(10447, ssl.TLSVersion.TLSv1_2)
+
+    @decorators.idempotent_id('327eab2d-5c0a-4e2d-a3ad-e09304cf1639')
+    def test_tls_version_update_enforcement(self):
+        """Test updating tls_versions changes enforcement."""
+        if not self.mem_listener_client.is_version_supported(
+                self.api_version, '2.17'):
+            raise self.skipException('tls_versions requires API v2.17+')
+
+        listener = self._create_tls_listener(
+            10446, tls_versions=['TLSv1.2', 'TLSv1.3'])
+
+        for ver_enum, ver_str in [
+            (ssl.TLSVersion.TLSv1_2, 'TLSv1.2'),
+            (ssl.TLSVersion.TLSv1_3, 'TLSv1.3'),
+        ]:
+            version, _ = self._ssl_connect(10446, ver_enum)
+            self.assertEqual(version, ver_str)
+
+        self.mem_listener_client.update_listener(
+            listener[const.ID], tls_versions=['TLSv1.2'])
+        self._wait_for_lb_active()
+
+        version, _ = self._ssl_connect(
+            10446, ssl.TLSVersion.TLSv1_2)
+        self.assertEqual(version, 'TLSv1.2')
+        self._ssl_should_fail(10446, ssl.TLSVersion.TLSv1_3)
+
+    @decorators.idempotent_id('d9595338-c0c1-44c5-b802-07937f72bdb4')
+    def test_tls_cipher_update_enforcement(self):
+        """Test updating tls_ciphers changes enforcement."""
+        if not self.mem_listener_client.is_version_supported(
+                self.api_version, '2.15'):
+            raise self.skipException('tls_ciphers requires API v2.15+')
+
+        cipher_a = 'ECDHE-RSA-AES256-GCM-SHA384'
+        cipher_b = 'ECDHE-RSA-AES128-GCM-SHA256'
+
+        tls_versions = None
+        if self.mem_listener_client.is_version_supported(
+                self.api_version, '2.17'):
+            tls_versions = ['TLSv1.2']
+        listener = self._create_tls_listener(
+            10448, tls_versions=tls_versions,
+            tls_ciphers=cipher_a + ':' + cipher_b)
+
+        for cipher in [cipher_a, cipher_b]:
+            _, negotiated = self._ssl_connect(
+                10448, ssl.TLSVersion.TLSv1_2, ciphers=cipher)
+            self.assertEqual(negotiated, cipher)
+
+        self.mem_listener_client.update_listener(
+            listener[const.ID], tls_ciphers=cipher_a)
+        self._wait_for_lb_active()
+
+        _, negotiated = self._ssl_connect(
+            10448, ssl.TLSVersion.TLSv1_2, ciphers=cipher_a)
+        self.assertEqual(negotiated, cipher_a)
+        self._ssl_should_fail(10448, ssl.TLSVersion.TLSv1_2,
+                              ciphers=cipher_b)
+
     @decorators.idempotent_id('7d9dcae6-3e2c-4eae-9bfb-1ef0d00aa530')
     @testtools.skipUnless(
         CONF.loadbalancer_feature_enabled.prometheus_listener_enabled,
