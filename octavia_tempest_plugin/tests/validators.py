@@ -458,3 +458,46 @@ class ValidatorsMixin(test.BaseTestCase):
             except Exception as e:
                 LOG.warning('make_udp_request has failed with: %s', e)
         return received_data
+
+    @staticmethod
+    def http_requests_single_connection(
+            dst_ip, dst_port, request_number,
+            delay, result, index, tcp_timeout=1, url_path=''):
+        """This function is used as a thread target function.
+
+        :param dst_ip: Destination HTTP server IP.
+        :param dst_port: Destination HTTP server port.
+        :param request_number: A number of subsequent GET requests to be sent
+               on the same TCP connection/session.
+        :param delay: Delay in [sec] between the GET requests.
+        :param result: A list of Nones: [None, None..., None] as a number of
+               threads to be started. Each thread will then update appropriate
+               item in this list with its own retrieved data.
+        :param index: Indexing the threads.
+        :param tcp_timeout: Python Requests module TCP timeout.
+        :param url_path: URL path to request (e.g., '/slow?delay=10s').
+        :return: Updated by threads "result" list, for example 1 threads
+                 with a single GET may look like this:
+                 [{'ConnectionStatus': True,
+                 'RespondData': [{'RequestNumber': 0,'ResponseCode': 200,
+                 'ResponseContentSize': 1}]
+
+        """
+        s = None
+        try:
+            s = requests.Session()
+            responses = []
+            for req in range(request_number):
+                r = s.get('http://{}:{}{}'.format(
+                    dst_ip, dst_port, url_path), timeout=tcp_timeout)
+                responses.append({
+                    'RequestNumber': req, 'ResponseCode': r.status_code,
+                    'ResponseContentSize': len(r.content)})
+                time.sleep(delay)
+            result[index] = {
+                'ConnectionStatus': True, 'RespondData': responses}
+        except Exception as e:
+            result[index] = {'ConnectionStatus': False, 'RespondData': e}
+        finally:
+            if s is not None:
+                s.close()
